@@ -1,4 +1,5 @@
 from __future__ import print_function
+from ScoutSuite import __version__
 
 formatted_provider_name = {
     'aliyun': 'Aliyun',
@@ -15,7 +16,9 @@ formatted_service_name = {
     'cloudformation': 'CloudFormation',
     'cloudtrail': 'CloudTrail',
     'cloudwatch': 'CloudWatch',
+    'cloudfront': 'CloudFront',
     'credentials': 'Credentials',
+    'codebuild': 'CodeBuild',
     'cognito': 'Cognito',
     'config': 'Config',
     'directconnect': 'Direct Connect',
@@ -25,12 +28,14 @@ formatted_service_name = {
     'elbv2': 'ELBv2',
     'eks': 'EKS',
     'elasticache': 'ElastiCache',
+    'guardduty': 'GuardDuty',
     'lambda': 'Lambda',
     'awslambda': 'Lambda',
     'redshift': 'RedShift',
     'route53': 'Route53',
     'secretsmanager': 'Secrets Manager',
     'docdb': 'DocumentDB',
+    'ssm': 'Systems Manager',
     # Azure
     'aad': 'Azure Active Directory',
     'rbac': 'Azure RBAC',
@@ -46,7 +51,9 @@ formatted_service_name = {
     'virtualmachines': 'Virtual Machines',
     # GCP
     'cloudstorage': 'Cloud Storage',
+    'cloudmemorystore': 'Cloud Memorystore',
     'cloudsql': 'Cloud SQL',
+    'dns': 'DNS',
     'stackdriverlogging': 'Stackdriver Logging',
     'stackdrivermonitoring': 'Stackdriver Monitoring',
     'computeengine': 'Compute Engine',
@@ -96,3 +103,7 @@ def format_service_name(service):
     :return:
     """
     return formatted_service_name[service] if service in formatted_service_name else service.upper()
+
+
+def get_user_agent():
+    return 'Scout Suite/{} (https://github.com/nccgroup/ScoutSuite)'.format(__version__)

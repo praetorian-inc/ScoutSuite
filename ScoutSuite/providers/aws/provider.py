@@ -1,14 +1,13 @@
 import copy
 import os
 
-from ScoutSuite.core.console import print_error, print_exception
+from ScoutSuite.core.console import print_error, print_exception, print_debug
 from ScoutSuite.providers.aws.services import AWSServicesConfig
 from ScoutSuite.providers.aws.resources.vpc.base import put_cidr_name
-from ScoutSuite.providers.aws.utils import ec2_classic, get_aws_account_id
+from ScoutSuite.providers.aws.utils import ec2_classic, get_aws_account_id, get_partition_name
 from ScoutSuite.providers.base.configs.browser import combine_paths, get_object_at, get_value_at
 from ScoutSuite.providers.base.provider import BaseProvider
 from ScoutSuite.utils import manage_dictionary
-from ScoutSuite.providers.aws.utils import get_partition_name
 
 
 class AWSProvider(BaseProvider):
@@ -79,6 +78,16 @@ class AWSProvider(BaseProvider):
 
         if 'ec2' in self.service_list and 'iam' in self.service_list:
             self._match_instances_and_roles()
+        
+        if 'ec2' in self.service_list and 'vpc' in self.service_list:
+            self._match_instances_and_vpcs()
+            self._match_instances_and_subnets()
+        
+        if 'ec2' in self.service_list and 'codebuild' in self.service_list:
+            self._update_sg_usage_codebuild()
+
+        if 'awslambda' in self.service_list and 'iam' in self.service_list:
+            self._match_lambdas_and_roles()
 
         if 'elbv2' in self.service_list and 'ec2' in self.service_list:
             self._add_security_group_data_to_elbv2()
@@ -153,17 +162,23 @@ class AWSProvider(BaseProvider):
 
     def _check_ec2_zone_distribution(self):
         regions = self.services['ec2']['regions'].values()
-        self.services['ec2']['number_of_regions_with_instances'] = sum(
-            r['instances_count'] > 0 for r in regions)
+        self.services['ec2']['number_of_regions_with_instances'] = sum(r['instances_count'] > 0 for r in regions)
+
+        for regions in self.services['ec2']['regions'].values():
+            instances_availability_zones = set()
+            for vpcs in regions['vpcs'].values():
+                for instance in vpcs['instances'].values():
+                    instances_availability_zones.add(instance.get('availability_zone'))
+            regions['instances_availability_zones'] = len(instances_availability_zones)
 
     def _add_last_snapshot_date_to_ec2_volumes(self):
         for region in self.services['ec2']['regions'].values():
             for volumeId, volume in region.get('volumes').items():
                 completed_snapshots = [s for s in region['snapshots'].values() if
-                                       s['VolumeId'] == volumeId and s['State'] == 'completed']
+                                       s['volume_id'] == volumeId and s['state'] == 'completed']
                 sorted_snapshots = sorted(
-                    completed_snapshots, key=lambda s: s['StartTime'], reverse=True)
-                volume['LastSnapshotDate'] = sorted_snapshots[0]['StartTime'] if len(
+                    completed_snapshots, key=lambda s: s['start_time'], reverse=True)
+                volume['LastSnapshotDate'] = sorted_snapshots[0]['start_time'] if len(
                     sorted_snapshots) > 0 else None
 
     def add_security_group_name_to_ec2_grants_callback(self, current_config, path, current_path, ec2_grant,
@@ -391,15 +406,44 @@ class AWSProvider(BaseProvider):
             subnet = get_object_at(self, subnet_path)
             subnet['network_acl'] = acl_id
 
-    def match_instances_and_subnets_callback(self, current_config, path, current_path, instance_id, callback_args):
-        if 'ec2' in self.service_list and 'vpc' in self.service_list:  # validate both services were included in run
-            subnet_id = current_config['SubnetId']
-            if subnet_id:
-                vpc = self.subnet_map[subnet_id]
-                subnet = self.services['vpc']['regions'][vpc['region']]['vpcs'][vpc['vpc_id']]['subnets'][subnet_id]
-                manage_dictionary(subnet, 'instances', [])
-                if instance_id not in subnet['instances']:
-                    subnet['instances'].append(instance_id)
+    def _match_instances_and_subnets(self):
+        ec2_instances = self._get_ec2_instances_details(['id', 'vpc', 'region', 'SubnetId'])  # fetch all EC2 instances with only required fields
+        for instance in ec2_instances.values():
+            subnet = self.services['vpc']['regions'][instance['region']]['vpcs'][instance['vpc']]['subnets'][instance['SubnetId']]  # find the subnet reference
+            manage_dictionary(subnet, 'instances', [])  # initialize instances list for the subnet (if not already set)
+            if instance['id'] not in subnet['instances']:  # if instance is not already mapped to the subnet
+                subnet['instances'].append(instance['id'])  # append EC2 instance ID to instance list in subnet
+
+    def _get_ec2_instances_details(self, details=None):
+        """
+        Fetches a list of EC2 instances 
+
+        :param details [str]:       (Optional) List of details to be included, if not specified, all details will be included
+        :return:                    A dictionary of EC2 instances with the specified details
+        """
+        ec2_instances = {}
+        for ec2_region_id, ec2_region_data in self.services['ec2']['regions'].items():
+            if ec2_region_data['instances_count'] > 0:
+                for region_vpc_id, region_vpc_data in ec2_region_data['vpcs'].items():
+                    if region_vpc_data['instances_count'] > 0:
+                        for ec2_instance_id, ec2_instance_data in region_vpc_data['instances'].items():
+                            ec2_instances[ec2_instance_id] = ec2_instance_data.copy()
+                            ec2_instances[ec2_instance_id]['region'] = ec2_region_id
+                            ec2_instances[ec2_instance_id]['vpc'] = region_vpc_id
+        if details is not None:
+            for instance_key in ec2_instances.keys():
+                for detail in list(ec2_instances[instance_key].keys()):
+                    if detail not in details:
+                        ec2_instances[instance_key].pop(detail, None)
+        return ec2_instances
+
+    def _match_instances_and_vpcs(self):
+        ec2_instances = self._get_ec2_instances_details(['id', 'vpc', 'region'])  # fetch all EC2 instances with only required fields
+        for instance in ec2_instances.values():
+            vpc = self.services['vpc']['regions'][instance['region']]['vpcs'][instance['vpc']]  # find the VPC reference
+            manage_dictionary(vpc, 'instances', [])  # initialize instances list for the VPC (if not already set)
+            if instance['id'] not in vpc['instances']:  # if instance is not already mapped to the VPC
+                vpc['instances'].append(instance['id'])  # append EC2 instance ID to instance list in VPC
 
     def _match_instances_and_roles(self):
         if 'ec2' in self.service_list and 'iam' in self.service_list:  # validate both services were included in run
@@ -424,6 +468,25 @@ class AWSProvider(BaseProvider):
                             role_instances[instance_profile_id]
                         iam_config['roles'][role_id]['instances_count'] += len(
                             role_instances[instance_profile_id])
+
+    def _match_lambdas_and_roles(self):
+        if self.services.get('awslambda') and self.services.get('iam'):
+            awslambda_config = self.services['awslambda']
+            iam_config = self.services['iam']
+            awslambda_funtions = {}
+            for r in awslambda_config['regions']:
+                for lambda_function in awslambda_config['regions'][r]['functions']:
+                    awslambda_function = awslambda_config['regions'][r]['functions'][lambda_function]
+                    awslambda_function['region'] = r
+                    if awslambda_function['role_arn'] in awslambda_funtions:
+                        awslambda_funtions[awslambda_function['role_arn']][awslambda_function['name']] = awslambda_function
+                    else:
+                        awslambda_funtions[awslambda_function['role_arn']] = {awslambda_function['name']: awslambda_function}
+            for role_id in iam_config['roles']:
+                iam_config['roles'][role_id]['awslambdas_count'] = 0
+                if iam_config['roles'][role_id]['arn'] in awslambda_funtions:
+                    iam_config['roles'][role_id]['awslambdas'] = awslambda_funtions[iam_config['roles'][role_id]['arn']]
+                    iam_config['roles'][role_id]['awslambdas_count'] = len(awslambda_funtions[iam_config['roles'][role_id]['arn']])
 
     def process_vpc_peering_connections_callback(self, current_config, path, current_path, pc_id, callback_args):
 
@@ -600,39 +663,36 @@ class AWSProvider(BaseProvider):
             callback_args['clear_list'].append(region)
 
     def sort_vpc_flow_logs_callback(self, current_config, path, current_path, flow_log_id, callback_args):
-        # FIXME it's not clear if the below is still necessary/useful
-        return
-
-        # attached_resource = current_config['ResourceId']
-        # if attached_resource.startswith('vpc-'):
-        #     vpc_path = combine_paths(
-        #         current_path[0:4], ['vpcs', attached_resource])
-        #     try:
-        #         attached_vpc = get_object_at(self, vpc_path)
-        #     except Exception:
-        #         print_debug(
-        #             'It appears that the flow log %s is attached to a resource that was previously deleted (%s).' % (
-        #                 flow_log_id, attached_resource))
-        #         return
-        #     manage_dictionary(attached_vpc, 'flow_logs', [])
-        #     if flow_log_id not in attached_vpc['flow_logs']:
-        #         attached_vpc['flow_logs'].append(flow_log_id)
-        #     for subnet_id in attached_vpc['subnets']:
-        #         manage_dictionary(
-        #             attached_vpc['subnets'][subnet_id], 'flow_logs', [])
-        #         if flow_log_id not in attached_vpc['subnets'][subnet_id]['flow_logs']:
-        #             attached_vpc['subnets'][subnet_id]['flow_logs'].append(
-        #                 flow_log_id)
-        # elif attached_resource.startswith('subnet-'):
-        #     subnet_path = combine_paths(current_path[0:4],
-        #                                 ['vpcs', self.subnet_map[attached_resource]['vpc_id'], 'subnets',
-        #                                  attached_resource])
-        #     subnet = get_object_at(self, subnet_path)
-        #     manage_dictionary(subnet, 'flow_logs', [])
-        #     if flow_log_id not in subnet['flow_logs']:
-        #         subnet['flow_logs'].append(flow_log_id)
-        # else:
-        #     print_exception('Resource %s attached to flow logs is not handled' % attached_resource)
+        attached_resource = current_config['resource_id']
+        if attached_resource.startswith('vpc-'):
+            vpc_path = combine_paths(
+                current_path[0:4], ['vpcs', attached_resource])
+            try:
+                attached_vpc = get_object_at(self, vpc_path)
+            except Exception:
+                print_debug(
+                    'It appears that the flow log %s is attached to a resource that was previously deleted (%s).' % (
+                        flow_log_id, attached_resource))
+                return
+            manage_dictionary(attached_vpc, 'flow_logs', [])
+            if flow_log_id not in attached_vpc['flow_logs']:
+                attached_vpc['flow_logs'].append(flow_log_id)
+            for subnet_id in attached_vpc['subnets']:
+                manage_dictionary(
+                    attached_vpc['subnets'][subnet_id], 'flow_logs', [])
+                if flow_log_id not in attached_vpc['subnets'][subnet_id]['flow_logs']:
+                    attached_vpc['subnets'][subnet_id]['flow_logs'].append(
+                        flow_log_id)
+        elif attached_resource.startswith('subnet-'):
+            subnet_path = combine_paths(current_path[0:4],
+                                        ['vpcs', self.subnet_map[attached_resource]['vpc_id'], 'subnets',
+                                         attached_resource])
+            subnet = get_object_at(self, subnet_path)
+            manage_dictionary(subnet, 'flow_logs', [])
+            if flow_log_id not in subnet['flow_logs']:
+                subnet['flow_logs'].append(flow_log_id)
+        else:
+            print_exception('Resource %s attached to flow logs is not handled' % attached_resource)
 
     def get_db_attack_surface(self, current_config, path, current_path, db_id, callback_args):
         service = current_path[1]
@@ -774,3 +834,17 @@ class AWSProvider(BaseProvider):
                 policy['protocols'] = protocols
                 policy['options'] = options
                 policy['ciphers'] = ciphers
+
+    def _update_sg_usage_codebuild(self):
+        try:
+            for region in self.services['codebuild']['regions']:
+                for codebuild_project in self.services['codebuild']['regions'][region]['build_projects']:
+                    if 'vpc' in self.services['codebuild']['regions'][region]['build_projects'][codebuild_project] and 'security_groups' in self.services['codebuild']['regions'][region]['build_projects'][codebuild_project]:
+                        cb_project = self.services['codebuild']['regions'][region]['build_projects'][codebuild_project]
+                        for cb_project_sg in cb_project['security_groups']:
+                            manage_dictionary(self.services['ec2']['regions'][region]['vpcs'][cb_project['vpc']]['security_groups'][cb_project_sg], 'used_by', {'resource_type': {'codebuild_project': []}})
+                            self.services['ec2']['regions'][region]['vpcs'][cb_project['vpc']]['security_groups'][cb_project_sg]['used_by']['resource_type']['codebuild_project'].append({
+                                'id': cb_project['arn'], 'name': cb_project['name']
+                            })
+        except Exception as e:
+            print_exception(f'Failed to update security group usage for CodeBuild: {e}')

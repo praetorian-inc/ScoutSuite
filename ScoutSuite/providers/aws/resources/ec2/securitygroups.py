@@ -1,5 +1,6 @@
 from ScoutSuite.providers.aws.resources.base import AWSResources
 from ScoutSuite.providers.aws.facade.base import AWSFacade
+from ScoutSuite.providers.aws.utils import format_arn
 from ScoutSuite.utils import manage_dictionary
 from ScoutSuite.core.fs import load_data
 
@@ -11,6 +12,9 @@ class SecurityGroups(AWSResources):
         super().__init__(facade)
         self.region = region
         self.vpc = vpc
+        self.partition = facade.partition
+        self.service = 'ec2'
+        self.resource_type = 'security-group'
 
     async def fetch_all(self):
         raw_security_groups = await self.facade.ec2.get_security_groups(self.region, self.vpc)
@@ -22,9 +26,7 @@ class SecurityGroups(AWSResources):
         security_group = {}
         security_group['name'] = raw_security_group['GroupName']
         security_group['id'] = raw_security_group['GroupId']
-        security_group['arn'] = 'arn:aws:ec2:{}:{}:security-group/{}'.format(self.region,
-                                                     raw_security_group.get('OwnerId'),
-                                                     raw_security_group.get('GroupId'))
+        security_group['arn'] = format_arn(self.partition, self.service, self.region, raw_security_group.get('OwnerId'), raw_security_group.get('GroupId'), self.resource_type)
         security_group['description'] = raw_security_group['Description']
         security_group['owner_id'] = raw_security_group['OwnerId']
 
@@ -41,7 +43,28 @@ class SecurityGroups(AWSResources):
             raw_security_group['IpPermissionsEgress'])
         security_group['rules']['egress']['protocols'] = egress_protocols
         security_group['rules']['egress']['count'] = egress_rules_count
+
+        security_group['is_default_configuration'] = \
+            self._has_default_egress_rule(raw_security_group['IpPermissionsEgress']) and \
+            self._has_default_ingress_rule(raw_security_group['IpPermissions'], raw_security_group['GroupId'])
+
         return security_group['id'], security_group
+
+    def _has_default_egress_rule(self, rule_list):
+        for rule in rule_list:
+            if rule['IpProtocol'] == '-1':
+                for ip_range in rule['IpRanges']:
+                    if ip_range['CidrIp'] == '0.0.0.0/0':
+                        return True
+        return False
+
+    def _has_default_ingress_rule(self, rule_list, group_id):
+        for rule in rule_list:
+            if rule['IpProtocol'] == '-1':
+                for source_group in rule['UserIdGroupPairs']:
+                    if source_group['GroupId'] == group_id:
+                        return True
+        return False
 
     def _parse_security_group_rules(self, rules):
         protocols = {}

@@ -12,8 +12,18 @@
                 "default-allow-internal",
                 "default-allow-icmp",
                 "default-allow-rdp",
-                "default-allow-ssh"
+                "default-allow-ssh",
+                "auto-mode-vpc-allow-icmp",
+                "auto-mode-vpc-allow-internal",
+                "auto-mode-vpc-allow-rdp",
+                "auto-mode-vpc-allow-ssh"
             ]
+        ],
+        [
+            "computeengine.projects.id.firewalls.id.disabled",
+            "false",
+            ""
         ]
-    ]
+    ],
+    "id_suffix": "name"
 }
